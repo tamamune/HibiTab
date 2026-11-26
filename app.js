@@ -587,8 +587,8 @@ async function renderSettings() {
       lastSync && h('p', { class: 'note' }, `前回の同期: ${new Date(lastSync.at).toLocaleString('ja-JP')} `,
         lastSync.ok ? `（${lastSync.count} 日分を保存）` : h('span', { class: 'status-ng' }, `失敗: ${lastSync.error}`)),
       mode === 'web'
-        ? h('details', { style: 'margin: 8px 0; font-size: 12px; color: #666;' },
-            h('summary', { style: 'cursor: pointer; user-select: none;' }, '高度な設定（OAuth クライアント情報）'),
+        ? h('details', { style: 'margin: 8px 0; font-size: 12px; color: #666;', open: !s.driveConnected },
+            h('summary', { style: 'cursor: pointer; user-select: none; font-weight: bold; color: #444;' }, 'OAuth クライアント情報（クリックで開閉）'),
             h('div', { style: 'margin-top: 8px; padding-left: 8px; border-left: 2px solid #ddd;' },
               field('OAuth クライアントID（種類: ウェブアプリケーション）', el.driveClientId = h('input', { type: 'text', placeholder: 'xxxxxxxx.apps.googleusercontent.com', value: s.driveClientId }), null),
               h('div', { class: 'field' }, h('span', { class: 'lbl' }, '承認済みのリダイレクトURI に登録する値'), h('div', { class: 'code' }, chrome.identity.getRedirectURL())),

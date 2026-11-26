@@ -14,6 +14,7 @@ desktop.ini
 .claude/settings.local.json
 
 # ローカルシークレット
-lib/secrets.js
+# 秘密情報をGit管理から外したい場合は secrets.local.js などを利用してください
+lib/secrets.local.js
 GEMINI.md
 
