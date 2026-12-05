@@ -10,6 +10,7 @@ import {
   uploadConfigBackup,
   listConfigBackups,
   restoreConfigBackup,
+  pullRemoteData,
 } from './lib/drive.js';
 
 // ストレージの読み書きを直列化して取りこぼしを防ぐ
@@ -283,11 +284,28 @@ function syncDrive(opts = {}) {
   return syncing;
 }
 
-async function doSync({ interactive = false, dates = null } = {}) {
+async function doSync({ interactive = false, dates = null, isInitial = false } = {}) {
   const s = await getSettings();
   if (!s.driveEnabled) throw new Error('Google ドライブが未接続です');
   const { syncMeta = {} } = await chrome.storage.local.get('syncMeta');
   const device = await getDevice();
+
+  let remoteCount = 0;
+  let restored = false;
+  let restoredFavorites = 0;
+
+  // 初回同期時はアップロード前に Drive 側の設定・お気に入り・他端末データを取得して適用する
+  if (isInitial) {
+    try {
+      const pulled = await pullRemoteData(device, { interactive, isInitial: true });
+      remoteCount = pulled.remoteCount;
+      restored = pulled.restored;
+      restoredFavorites = pulled.restoredFavorites;
+    } catch (e) {
+      console.warn('初回データのダウンロードに失敗:', e);
+    }
+  }
+
   let targets = dates;
   if (!targets) {
     targets = [];
@@ -312,8 +330,17 @@ async function doSync({ interactive = false, dates = null } = {}) {
     } catch (e) {
       console.warn('設定バックアップのアップロードに失敗:', e);
     }
-    await chrome.storage.local.set({ syncMeta, lastSync: { at: Date.now(), ok: true, count } });
-    return { count };
+    // 通常同期時はアップロード後に他端末の最新データを取得
+    if (!isInitial) {
+      try {
+        const pulled = await pullRemoteData(device, { interactive, isInitial: false });
+        remoteCount = pulled.remoteCount;
+      } catch (e) {
+        console.warn('他端末データの取得に失敗:', e);
+      }
+    }
+    await chrome.storage.local.set({ syncMeta, lastSync: { at: Date.now(), ok: true, count, remoteCount } });
+    return { count, remoteCount, restored, restoredFavorites };
   } catch (e) {
     await chrome.storage.local.set({ syncMeta, lastSync: { at: Date.now(), ok: false, count, error: e.message } });
     throw e;
@@ -364,7 +391,7 @@ async function handle(msg) {
       return {};
     case 'driveConnect':
       await connectDrive();
-      return await syncDrive({ interactive: true });
+      return await syncDrive({ interactive: true, isInitial: true });
     case 'driveDisconnect':
       await disconnectDrive();
       return {};

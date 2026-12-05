@@ -2,7 +2,7 @@ import {
   getSettings, saveSettings, dateKey, normalizeUrl, hostOf, uid, listDays, protectionReason, isVivaldiPanel, getDevice,
   fmtDuration, fmtAgo, fmtTime, fmtDate, favicon,
 } from './lib/common.js';
-import { buildReportData, toMarkdown } from './lib/report.js';
+import { buildReportData, buildReportDataFromDay, mergeDaysData, toMarkdown } from './lib/report.js';
 import { authMode } from './lib/drive.js';
 
 const params = new URLSearchParams(location.search);
@@ -19,6 +19,7 @@ const state = {
   freqUnit: localStorage.getItem('freqUnit') || 'page',
   archLimit: 200,
   reportDate: dateKey(),
+  deviceFilter: localStorage.getItem('deviceFilter') || 'local',
 };
 
 const main = document.getElementById('main');
@@ -96,6 +97,37 @@ async function getFavorites() {
   return (await chrome.storage.local.get('favorites')).favorites || [];
 }
 
+async function getRemoteDevices() {
+  const { remoteDevices = {} } = await chrome.storage.local.get('remoteDevices');
+  const list = Object.values(remoteDevices).sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  if (state.deviceFilter !== 'local' && state.deviceFilter !== 'all' && !list.some((r) => r.device?.id === state.deviceFilter)) {
+    state.deviceFilter = 'local';
+    localStorage.setItem('deviceFilter', 'local');
+  }
+  return list;
+}
+
+function deviceFilterSelect(remotes, device) {
+  if (!remotes.length) return null;
+  const opts = [
+    ['local', `この PC (${device.name})`],
+    ['all', `すべての端末 (${remotes.length + 1})`],
+    ...remotes.map((r) => [r.device.id, `💻 ${r.device.name}`]),
+  ];
+  return h(
+    'select',
+    {
+      title: '表示する端末を切り替え',
+      onchange: (e) => {
+        state.deviceFilter = e.target.value;
+        localStorage.setItem('deviceFilter', state.deviceFilter);
+        render();
+      },
+    },
+    opts.map(([v, label]) => h('option', { value: v, selected: state.deviceFilter === v }, label)),
+  );
+}
+
 async function toggleFavorite(url, title) {
   const favs = await getFavorites();
   const n = normalizeUrl(url);
@@ -140,12 +172,14 @@ async function openUrl(url) {
 // ---------------- 開いているタブ ----------------
 
 async function renderOpen() {
-  const [tabs, s, favs, sess, cur] = await Promise.all([
+  const [tabs, s, favs, sess, cur, remotes, device] = await Promise.all([
     chrome.tabs.query({}),
     getSettings(),
     getFavorites(),
     chrome.storage.session.get(['lastActive', 'protectedTabs', 'protectedWindows']),
     chrome.windows.getCurrent(),
+    getRemoteDevices(),
+    getDevice(),
   ]);
   const lastActive = sess.lastActive || {};
   const protectedTabs = sess.protectedTabs || [];
@@ -171,12 +205,13 @@ async function renderOpen() {
       h('span', { class: 'summary' }, `${items.length} タブ`,
         h('span', { class: 'muted' }, s.autoClose ? ` ・ ${fmtDuration(thr)}放置で自動アーカイブ` : ' ・ 自動アーカイブ オフ')),
       h('span', { class: 'spacer' }),
-      h('select', {
+      deviceFilterSelect(remotes, device),
+      state.deviceFilter === 'local' && h('select', {
         onchange: (e) => { state.openSort = e.target.value; localStorage.setItem('openSort', state.openSort); render(); },
       },
         h('option', { value: 'window', selected: state.openSort === 'window' }, 'ウィンドウ順'),
         h('option', { value: 'idle', selected: state.openSort === 'idle' }, '放置が長い順')),
-      h('button', {
+      state.deviceFilter === 'local' && h('button', {
         class: 'primary', disabled: !due.length,
         title: '放置時間が設定値を超えたタブをアーカイブして閉じます',
         onclick: run(async () => {
@@ -213,27 +248,64 @@ async function renderOpen() {
     });
   };
 
-  if (!shown.length) root.append(h('div', { class: 'empty' }, '該当するタブはありません'));
-  else if (state.openSort === 'idle') {
-    root.append(h('div', { class: 'group' }, shown.sort((a, b) => b.idle - a.idle).map(tabRow)));
-  } else {
-    const wins = [...new Set(shown.map((i) => i.t.windowId))].sort((a, b) => (a === cur.id ? -1 : b === cur.id ? 1 : a - b));
-    wins.forEach((w, n) => {
-      const list = shown.filter((i) => i.t.windowId === w).sort((a, b) => a.t.index - b.t.index);
-      const prot = protectedWindows.includes(w);
-      root.append(h('div', { class: 'group' + (prot ? ' win-protected' : '') },
+  const showLocal = state.deviceFilter === 'local' || state.deviceFilter === 'all';
+  if (showLocal) {
+    if (!shown.length && state.deviceFilter === 'local') root.append(h('div', { class: 'empty' }, '該当するタブはありません'));
+    else if (state.openSort === 'idle') {
+      root.append(h('div', { class: 'group' }, shown.sort((a, b) => b.idle - a.idle).map(tabRow)));
+    } else {
+      const wins = [...new Set(shown.map((i) => i.t.windowId))].sort((a, b) => (a === cur.id ? -1 : b === cur.id ? 1 : a - b));
+      wins.forEach((w, n) => {
+        const list = shown.filter((i) => i.t.windowId === w).sort((a, b) => a.t.index - b.t.index);
+        const prot = protectedWindows.includes(w);
+        root.append(h('div', { class: 'group' + (prot ? ' win-protected' : '') },
+          h('div', { class: 'group-head' },
+            w === cur.id ? 'このウィンドウ' : `ウィンドウ ${n + 1}`,
+            h('span', { class: 'muted' }, `${list.length}`),
+            prot && h('span', { class: 'pill ok' }, '🛡 自動で閉じない'),
+            h('span', { class: 'spacer' }),
+            h('button', {
+              class: prot ? 'prot-on' : '',
+              title: prot ? 'このウィンドウの保護を解除' : 'このウィンドウのタブを自動アーカイブの対象外にする',
+              onclick: run(() => toggleProtectWindow(w)),
+            }, prot ? '🛡 保護を解除' : '🛡 このウィンドウを保護')),
+          list.map(tabRow)));
+      });
+    }
+  }
+
+  if (state.deviceFilter !== 'local') {
+    const targetRemotes = state.deviceFilter === 'all' ? remotes : remotes.filter((r) => r.device.id === state.deviceFilter);
+    let remoteShownCount = 0;
+    for (const r of targetRemotes) {
+      const rTabs = (r.openTabs || []).filter((t) => matches(t.title, t.url));
+      remoteShownCount += rTabs.length;
+      if (!rTabs.length && state.deviceFilter === 'all') continue;
+      root.append(h('div', { class: 'group' },
         h('div', { class: 'group-head' },
-          w === cur.id ? 'このウィンドウ' : `ウィンドウ ${n + 1}`,
-          h('span', { class: 'muted' }, `${list.length}`),
-          prot && h('span', { class: 'pill ok' }, '🛡 自動で閉じない'),
+          `💻 ${r.device.name}`,
+          h('span', { class: 'muted' }, `${rTabs.length}`),
           h('span', { class: 'spacer' }),
-          h('button', {
-            class: prot ? 'prot-on' : '',
-            title: prot ? 'このウィンドウの保護を解除' : 'このウィンドウのタブを自動アーカイブの対象外にする',
-            onclick: run(() => toggleProtectWindow(w)),
-          }, prot ? '🛡 保護を解除' : '🛡 このウィンドウを保護')),
-        list.map(tabRow)));
-    });
+          h('span', { class: 'muted' }, `${fmtAgo(Date.now() - (r.savedAt || 0))}に同期`)),
+        rTabs.length ? rTabs.map((t) => {
+          const isFav = favSet.has(normalizeUrl(t.url));
+          return row({
+            url: t.url, title: t.title,
+            meta: [
+              t.pinned && '📌',
+              t.lastActive && h('span', null, fmtAgo(Date.now() - t.lastActive)),
+              h('span', { class: 'host' }, hostOf(t.url)),
+            ],
+            onClick: run(() => openUrl(t.url)),
+            actions: [
+              btn(isFav ? '★' : '☆', isFav ? 'お気に入りから外す' : 'お気に入りに追加', run(() => toggleFavorite(t.url, t.title)), isFav ? 'on' : ''),
+            ],
+          });
+        }) : h('div', { class: 'empty' }, '開いているタブの記録がありません（相手端末で同期すると表示されます）')));
+    }
+    if (state.deviceFilter === 'all' && !shown.length && !remoteShownCount) {
+      root.append(h('div', { class: 'empty' }, '該当するタブはありません'));
+    }
   }
   return root;
 }
@@ -241,9 +313,28 @@ async function renderOpen() {
 // ---------------- お気に入り ----------------
 
 async function renderFavorites() {
-  const [favs, tabs] = await Promise.all([getFavorites(), chrome.tabs.query({})]);
+  const [favs, tabs, remotes, device] = await Promise.all([getFavorites(), chrome.tabs.query({}), getRemoteDevices(), getDevice()]);
   const openSet = new Set(tabs.map((t) => normalizeUrl(t.url || '')));
-  const shown = favs.filter((f) => matches(f.title, f.url));
+  const localFavSet = new Set(favs.map((f) => normalizeUrl(f.url)));
+
+  let targetFavs = favs.map((f) => ({ ...f, _isLocal: true }));
+  if (state.deviceFilter === 'all') {
+    const seen = new Set(localFavSet);
+    for (const r of remotes) {
+      for (const f of r.favorites || []) {
+        const n = normalizeUrl(f.url);
+        if (!seen.has(n)) {
+          seen.add(n);
+          targetFavs.push({ ...f, _isLocal: false, _deviceName: r.device.name });
+        }
+      }
+    }
+  } else if (state.deviceFilter !== 'local') {
+    const r = remotes.find((x) => x.device.id === state.deviceFilter);
+    targetFavs = (r?.favorites || []).map((f) => ({ ...f, _isLocal: false, _deviceName: r.device.name }));
+  }
+
+  const shown = targetFavs.filter((f) => matches(f.title, f.url));
 
   const save = (list) => chrome.storage.local.set({ favorites: list });
   const urlInput = h('input', { type: 'url', placeholder: 'https://… を追加', style: 'flex:1;min-width:140px' });
@@ -262,9 +353,10 @@ async function renderFavorites() {
 
   const root = h('div', null,
     h('div', { class: 'toolbar' },
-      h('span', { class: 'summary' }, `お気に入り ${favs.length}`),
+      h('span', { class: 'summary' }, `お気に入り ${targetFavs.length}`),
       h('span', { class: 'spacer' }),
-      isPopup && h('button', {
+      deviceFilterSelect(remotes, device),
+      isPopup && state.deviceFilter === 'local' && h('button', {
         onclick: run(async () => {
           const [t] = await chrome.tabs.query({ active: true, currentWindow: true });
           if (!t?.url) return;
@@ -280,19 +372,25 @@ async function renderFavorites() {
           for (const f of shown) if (!openSet.has(normalizeUrl(f.url))) await chrome.tabs.create({ url: f.url, active: false });
         }),
       }, 'すべて開く')),
-    h('div', { class: 'toolbar', style: 'padding-top:0' }, urlInput, h('button', { onclick: addUrl }, '追加')));
+    state.deviceFilter === 'local' && h('div', { class: 'toolbar', style: 'padding-top:0' }, urlInput, h('button', { onclick: addUrl }, '追加')));
 
   if (!shown.length) {
-    root.append(h('div', { class: 'empty' }, favs.length ? '該当なし' : '☆ ボタンでタブをお気に入りに登録できます。\nお気に入りのタブは自動アーカイブの対象外になります（設定で変更可）。'));
+    root.append(h('div', { class: 'empty' }, targetFavs.length ? '該当なし' : '☆ ボタンでタブをお気に入りに登録できます。\nお気に入りのタブは自動アーカイブの対象外になります（設定で変更可）。'));
     return root;
   }
   root.append(h('div', { class: 'group' }, shown.map((f) => {
     const isOpen = openSet.has(normalizeUrl(f.url));
+    const isLocalFav = localFavSet.has(normalizeUrl(f.url));
     return row({
       url: f.url, title: f.title,
-      meta: [isOpen && h('span', { class: 'pill ok' }, '開いている'), h('span', { class: 'host' }, hostOf(f.url)), h('span', null, `${fmtDate(dateKey(f.addedAt))} 追加`)],
+      meta: [
+        isOpen && h('span', { class: 'pill ok' }, '開いている'),
+        f._deviceName && h('span', { class: 'pill' }, `💻 ${f._deviceName}`),
+        h('span', { class: 'host' }, hostOf(f.url)),
+        f.addedAt && h('span', null, `${fmtDate(dateKey(f.addedAt))} 追加`),
+      ],
       onClick: run(() => openUrl(f.url)),
-      actions: [
+      actions: f._isLocal ? [
         btn('↑', '上へ', run(async () => {
           const list = await getFavorites();
           const i = list.findIndex((x) => x.id === f.id);
@@ -306,6 +404,8 @@ async function renderFavorites() {
           if (x) { x.title = name.trim() || x.url; await save(list); }
         })),
         btn('✕', 'お気に入りから削除', run(async () => save((await getFavorites()).filter((x) => x.id !== f.id)))),
+      ] : [
+        btn(isLocalFav ? '★' : '☆', isLocalFav ? 'この PC のお気に入りから外す' : 'この PC のお気に入りに追加', run(() => toggleFavorite(f.url, f.title)), isLocalFav ? 'on' : ''),
       ],
     });
   })));
@@ -319,28 +419,49 @@ async function renderFrequent() {
   const days = await listDays();
   const from = state.freqPeriod ? dateKey(now - (state.freqPeriod - 1) * 86_400_000) : '';
   const keys = days.filter((d) => d >= from).map((d) => 'day:' + d);
-  const [data, favs, { hiddenFrequent = [] }, tabs] = await Promise.all([
-    keys.length ? chrome.storage.local.get(keys) : {},
+  const [localData, favs, { hiddenFrequent = [] }, tabs, remotes, device] = await Promise.all([
+    keys.length && state.deviceFilter !== 'none' ? chrome.storage.local.get(keys) : {},
     getFavorites(),
     chrome.storage.local.get('hiddenFrequent'),
     chrome.tabs.query({}),
+    getRemoteDevices(),
+    getDevice(),
   ]);
   const site = state.freqUnit === 'site';
   const hidden = new Set(hiddenFrequent);
   const favSet = new Set(favs.map((f) => normalizeUrl(f.url)));
   const openSet = new Set(tabs.map((t) => normalizeUrl(t.url || '')));
 
+  const sources = [];
+  if (state.deviceFilter === 'local' || state.deviceFilter === 'all') {
+    sources.push(localData);
+  }
+  if (state.deviceFilter !== 'local') {
+    const targetRemotes = state.deviceFilter === 'all' ? remotes : remotes.filter((r) => r.device.id === state.deviceFilter);
+    for (const r of targetRemotes) {
+      const rData = {};
+      for (const [k, day] of Object.entries(r.days || {})) {
+        if (!k.startsWith('day:')) continue;
+        const d = k.slice(4);
+        if (d >= from) rData[k] = day;
+      }
+      sources.push(rData);
+    }
+  }
+
   const agg = new Map();
-  for (const [k, day] of Object.entries(data)) {
-    for (const p of Object.values(day.pages || {})) {
-      const host = hostOf(p.url);
-      const key = site ? host : p.url;
-      const a = agg.get(key) || { key, url: site ? `https://${host}/` : p.url, title: site ? host : p.title, count: 0, days: new Set(), pages: new Set(), last: 0 };
-      a.count += p.count;
-      a.days.add(k);
-      a.pages.add(p.url);
-      if (p.last > a.last) { a.last = p.last; if (!site) a.title = p.title; }
-      agg.set(key, a);
+  for (const data of sources) {
+    for (const [k, day] of Object.entries(data)) {
+      for (const p of Object.values(day.pages || {})) {
+        const host = hostOf(p.url);
+        const key = site ? host : p.url;
+        const a = agg.get(key) || { key, url: site ? `https://${host}/` : p.url, title: site ? host : p.title, count: 0, days: new Set(), pages: new Set(), last: 0 };
+        a.count += p.count;
+        a.days.add(k);
+        a.pages.add(p.url);
+        if (p.last > a.last) { a.last = p.last; if (!site) a.title = p.title; }
+        agg.set(key, a);
+      }
     }
   }
   const list = [...agg.values()]
@@ -356,6 +477,7 @@ async function renderFrequent() {
     h('div', { class: 'toolbar' },
       h('span', { class: 'summary' }, 'よく見るタブ'),
       h('span', { class: 'spacer' }),
+      deviceFilterSelect(remotes, device),
       sel(state.freqPeriod, [[1, '今日'], [7, '7日間'], [30, '30日間'], [90, '90日間'], [0, '全期間']], (v) => {
         state.freqPeriod = Number(v); localStorage.setItem('freqPeriod', v); render();
       }),
@@ -401,16 +523,37 @@ async function renderFrequent() {
 // ---------------- アーカイブ ----------------
 
 async function renderArchive() {
-  const [{ archive = [] }, s] = await Promise.all([chrome.storage.local.get('archive'), getSettings()]);
-  const shown = archive.filter((a) => matches(a.title, a.url));
+  const [{ archive = [] }, s, remotes, device] = await Promise.all([
+    chrome.storage.local.get('archive'),
+    getSettings(),
+    getRemoteDevices(),
+    getDevice(),
+  ]);
+
+  let targetArchive = [];
+  if (state.deviceFilter === 'local' || state.deviceFilter === 'all') {
+    targetArchive.push(...archive.map((a) => ({ ...a, _isLocal: true })));
+  }
+  if (state.deviceFilter !== 'local') {
+    const targetRemotes = state.deviceFilter === 'all' ? remotes : remotes.filter((r) => r.device.id === state.deviceFilter);
+    for (const r of targetRemotes) {
+      targetArchive.push(...(r.archive || []).map((a) => ({ ...a, _isLocal: false, _deviceName: r.device.name })));
+    }
+  }
+  if (state.deviceFilter === 'all') {
+    targetArchive.sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
+  }
+
+  const shown = targetArchive.filter((a) => matches(a.title, a.url));
   const limited = shown.slice(0, state.archLimit);
 
   const root = h('div', null,
     h('div', { class: 'toolbar' },
-      h('span', { class: 'summary' }, `アーカイブ ${archive.length}`,
+      h('span', { class: 'summary' }, `アーカイブ ${targetArchive.length}`,
         h('span', { class: 'muted' }, s.archiveRetentionDays ? ` ・ ${s.archiveRetentionDays}日間保存` : ' ・ 無期限保存')),
       h('span', { class: 'spacer' }),
-      h('button', {
+      deviceFilterSelect(remotes, device),
+      state.deviceFilter === 'local' && h('button', {
         class: 'danger', disabled: !archive.length,
         onclick: run(async () => {
           if (!confirm('アーカイブをすべて削除します（日報の記録は残ります）。よろしいですか？')) return;
@@ -419,7 +562,7 @@ async function renderArchive() {
       }, 'すべて削除')));
 
   if (!limited.length) {
-    root.append(h('div', { class: 'empty' }, archive.length ? '該当なし' : '放置されて自動で閉じたタブや、📦 で閉じたタブがここに保存されます。'));
+    root.append(h('div', { class: 'empty' }, targetArchive.length ? '該当なし' : '放置されて自動で閉じたタブや、📦 で閉じたタブがここに保存されます。'));
     return root;
   }
 
@@ -430,27 +573,37 @@ async function renderArchive() {
     groups.get(d).push(a);
   }
   for (const [d, items] of groups) {
-    const ids = items.map((a) => a.id);
+    const localIds = items.filter((a) => a._isLocal).map((a) => a.id);
     root.append(h('div', { class: 'group' },
       h('div', { class: 'group-head' },
         d === dateKey() ? `今日 ${fmtDate(d)}` : fmtDate(d),
         h('span', { class: 'muted' }, `${items.length}`),
         h('span', { class: 'spacer' }),
-        h('button', { onclick: run(async () => { const r = await send({ type: 'restoreArchive', ids }); toast(`${r.count} 件を復元しました`); }) }, 'すべて復元'),
-        h('button', { class: 'danger', onclick: run(() => send({ type: 'deleteArchive', ids })) }, '削除')),
+        localIds.length > 0 && h('button', { onclick: run(async () => { const r = await send({ type: 'restoreArchive', ids: localIds }); toast(`${r.count} 件を復元しました`); }) }, 'すべて復元'),
+        localIds.length > 0 && h('button', { class: 'danger', onclick: run(() => send({ type: 'deleteArchive', ids: localIds })) }, '削除')),
       items.map((a) => row({
         url: a.url, title: a.title,
         meta: [
           h('span', null, fmtTime(a.archivedAt)),
           h('span', { class: a.reason === 'auto' ? 'pill warn' : 'pill' }, a.reason === 'auto' ? '自動' : '手動'),
+          a._deviceName && h('span', { class: 'pill' }, `💻 ${a._deviceName}`),
           a.lastActive && h('span', null, `放置 ${fmtDuration(a.archivedAt - a.lastActive)}`),
           h('span', { class: 'host' }, hostOf(a.url)),
         ],
-        onClick: run(async () => { await send({ type: 'restoreArchive', ids: [a.id] }); toast('復元しました（バックグラウンドで開きました）'); }),
-        actions: [
+        onClick: run(async () => {
+          if (a._isLocal) {
+            await send({ type: 'restoreArchive', ids: [a.id] });
+            toast('復元しました（バックグラウンドで開きました）');
+          } else {
+            await openUrl(a.url);
+          }
+        }),
+        actions: a._isLocal ? [
           btn('↺', '復元（開いてアーカイブから外す）', run(() => send({ type: 'restoreArchive', ids: [a.id] }))),
           btn('☆', 'お気に入りに追加', run(() => toggleFavorite(a.url, a.title))),
           btn('✕', '削除', run(() => send({ type: 'deleteArchive', ids: [a.id] }))),
+        ] : [
+          btn('☆', 'お気に入りに追加', run(() => toggleFavorite(a.url, a.title))),
         ],
       }))));
   }
@@ -466,14 +619,48 @@ async function renderArchive() {
 // ---------------- 日報 ----------------
 
 async function renderReport() {
-  const days = await listDays();
+  const [localDays, s, { syncMeta = {}, lastSync, driveFolder }, device, remotes] = await Promise.all([
+    listDays(), getSettings(), chrome.storage.local.get(['syncMeta', 'lastSync', 'driveFolder']), getDevice(), getRemoteDevices(),
+  ]);
+
+  const daySet = new Set(state.deviceFilter === 'local' || state.deviceFilter === 'all' ? localDays : []);
+  if (state.deviceFilter !== 'local') {
+    const targetRemotes = state.deviceFilter === 'all' ? remotes : remotes.filter((r) => r.device.id === state.deviceFilter);
+    for (const r of targetRemotes) {
+      for (const k of Object.keys(r.days || {})) {
+        if (k.startsWith('day:')) daySet.add(k.slice(4));
+      }
+    }
+  }
   const today = dateKey();
-  if (!days.includes(today)) days.unshift(today);
+  daySet.add(today);
+  const days = [...daySet].sort().reverse();
   if (!days.includes(state.reportDate)) state.reportDate = today;
   const date = state.reportDate;
-  const [d, s, { syncMeta = {}, lastSync, driveFolder }, device] = await Promise.all([
-    buildReportData(date), getSettings(), chrome.storage.local.get(['syncMeta', 'lastSync', 'driveFolder']), getDevice(),
-  ]);
+
+  let d;
+  let reportDeviceName = device.name;
+  if (state.deviceFilter === 'local') {
+    d = await buildReportData(date);
+  } else if (state.deviceFilter === 'all') {
+    const entries = [];
+    if (localDays.includes(date)) {
+      const localDayKey = 'day:' + date;
+      const localDay = (await chrome.storage.local.get(localDayKey))[localDayKey];
+      entries.push({ day: localDay, deviceName: device.name });
+    }
+    for (const r of remotes) {
+      const rDay = r.days?.['day:' + date];
+      if (rDay) entries.push({ day: rDay, deviceName: r.device.name });
+    }
+    d = buildReportDataFromDay(date, mergeDaysData(entries));
+    reportDeviceName = `全端末 (${remotes.length + 1})`;
+  } else {
+    const r = remotes.find((x) => x.device.id === state.deviceFilter);
+    d = buildReportDataFromDay(date, r?.days?.['day:' + date]);
+    reportDeviceName = r?.device?.name || device.name;
+  }
+
   const idx = days.indexOf(date);
   const go = (i) => { state.reportDate = days[i]; render(); };
   const meta = syncMeta[date];
@@ -484,9 +671,10 @@ async function renderReport() {
       h('select', { onchange: (e) => { state.reportDate = e.target.value; render(); } },
         days.map((x) => h('option', { value: x, selected: x === date }, `${x}（${fmtDate(x).split(' ')[1].slice(1, 2)}）`))),
       h('button', { disabled: idx <= 0, title: '次の日', onclick: () => go(idx - 1) }, '▶'),
+      deviceFilterSelect(remotes, device),
       h('span', { class: 'spacer' }),
-      h('button', { title: 'クリップボードにコピー', onclick: run(async () => { await navigator.clipboard.writeText(toMarkdown(d, device.name)); toast('Markdown をコピーしました'); }) }, 'コピー'),
-      h('button', { onclick: () => download(`タブ日報_${date}.md`, toMarkdown(d, device.name)) }, '⬇ .md'),
+      h('button', { title: 'クリップボードにコピー', onclick: run(async () => { await navigator.clipboard.writeText(toMarkdown(d, reportDeviceName)); toast('Markdown をコピーしました'); }) }, 'コピー'),
+      h('button', { onclick: () => download(`タブ日報_${date}.md`, toMarkdown(d, reportDeviceName)) }, '⬇ .md'),
       s.driveEnabled
         ? h('button', { class: 'primary', onclick: run(async () => { toast('同期中…'); await send({ type: 'syncNow', dates: [date] }); toast('Google ドライブに保存しました'); }) }, 'Drive に保存')
         : h('button', { onclick: () => setView('settings') }, 'Drive 連携を設定')),
@@ -515,7 +703,12 @@ async function renderReport() {
     h('div', { class: 'group-head' }, '閲覧したページ（時系列）', h('span', { class: 'muted' }, pages.length)),
     pages.length ? pages.map((p) => row({
       url: p.url, title: p.title,
-      meta: [h('span', null, fmtTime(p.first)), p.count > 1 && h('span', { class: 'pill acc' }, `×${p.count}`), h('span', { class: 'host' }, hostOf(p.url))],
+      meta: [
+        h('span', null, fmtTime(p.first)),
+        p.count > 1 && h('span', { class: 'pill acc' }, `×${p.count}`),
+        ...(state.deviceFilter === 'all' && p.devices ? p.devices.map((dn) => h('span', { class: 'pill' }, `💻 ${dn}`)) : []),
+        h('span', { class: 'host' }, hostOf(p.url)),
+      ],
       onClick: run(() => openUrl(p.url)),
       actions: [btn('☆', 'お気に入りに追加', run(() => toggleFavorite(p.url, p.title)))],
     })) : h('div', { class: 'empty' }, '記録なし')));
@@ -525,7 +718,12 @@ async function renderReport() {
       h('div', { class: 'group-head' }, 'アーカイブしたタブ', h('span', { class: 'muted' }, d.archived.length)),
       d.archived.filter((a) => matches(a.title, a.url)).map((a) => row({
         url: a.url, title: a.title,
-        meta: [h('span', null, fmtTime(a.archivedAt)), h('span', { class: 'pill' }, a.reason === 'auto' ? '自動' : '手動'), h('span', { class: 'host' }, hostOf(a.url))],
+        meta: [
+          h('span', null, fmtTime(a.archivedAt)),
+          h('span', { class: 'pill' }, a.reason === 'auto' ? '自動' : '手動'),
+          state.deviceFilter === 'all' && a.deviceName && h('span', { class: 'pill' }, `💻 ${a.deviceName}`),
+          h('span', { class: 'host' }, hostOf(a.url)),
+        ],
         onClick: run(() => openUrl(a.url)),
       }))));
   }
@@ -537,6 +735,7 @@ async function renderReport() {
 async function renderSettings() {
   const s = await getSettings();
   const device = await getDevice();
+  const remotes = await getRemoteDevices();
   const { lastSync, driveFolder } = await chrome.storage.local.get(['lastSync', 'driveFolder']);
   const mode = authMode();
   const el = {};
@@ -605,10 +804,13 @@ async function renderSettings() {
             await saveSettings(collect());
             toast('Google の認証画面を開きます…');
             const r = await send({ type: 'driveConnect' });
-            toast(`接続しました（${r.count} 日分を保存）`);
+            const parts = [`${r.count} 日分を保存`];
+            if (r.restored) parts.push(r.restoredFavorites ? `設定とお気に入り${r.restoredFavorites}件を取得` : 'Drive の設定を取得');
+            if (r.remoteCount) parts.push(`他端末 ${r.remoteCount} 台`);
+            toast(`接続しました（${parts.join('・')}）`);
           }),
         }, s.driveEnabled ? '再接続' : 'Google ドライブに接続'),
-        s.driveEnabled && h('button', { onclick: run(async () => { toast('同期中…'); const r = await send({ type: 'syncNow' }); toast(`${r.count} 日分を保存しました`); }) }, '今すぐ同期'),
+        s.driveEnabled && h('button', { onclick: run(async () => { toast('同期中…'); const r = await send({ type: 'syncNow' }); toast(`${r.count} 日分を保存しました${r.remoteCount ? `（他端末 ${r.remoteCount} 台を更新）` : ''}`); }) }, '今すぐ同期'),
         s.driveEnabled && h('button', { class: 'danger', onclick: run(async () => { if (confirm('Google ドライブとの接続を解除しますか？（ドライブ上のファイルは残ります）')) await send({ type: 'driveDisconnect' }); }) }, '接続解除'))),
     s.driveEnabled && h('div', { class: 'section' },
       h('h3', null, '設定・データのクラウド保存'),
@@ -643,7 +845,11 @@ async function renderSettings() {
               setTimeout(() => location.reload(), 1000);
             }
           }),
-        }, 'ドライブから復元'))),
+        }, 'ドライブから復元')),
+      remotes.length > 0 && h('div', { style: 'margin-top:10px' },
+        h('div', { class: 'lbl', style: 'font-size:12px;font-weight:600;margin-bottom:4px' }, `同期済みの他端末 (${remotes.length})`),
+        remotes.map((r) => h('div', { class: 'note', style: 'padding:2px 0' },
+          `💻 ${r.device.name} — ${new Date(r.savedAt).toLocaleString('ja-JP')}（タブ ${(r.openTabs || []).length}・お気に入り ${(r.favorites || []).length}・アーカイブ ${(r.archive || []).length}）`)))),
     h('div', { class: 'section' },
       h('h3', null, 'データ'),
       h('div', { class: 'inline' },
@@ -706,7 +912,7 @@ document.getElementById('openFull').addEventListener('click', async () => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (view === 'settings') {
     // 入力中のフォームを壊さないよう、接続状態などの変化だけ反映
-    if (area === 'local' && (changes.lastSync || changes.driveFolder || (changes.settings && changes.settings.oldValue?.driveEnabled !== changes.settings.newValue?.driveEnabled))) scheduleRender();
+    if (area === 'local' && (changes.lastSync || changes.driveFolder || changes.remoteDevices || (changes.settings && changes.settings.oldValue?.driveEnabled !== changes.settings.newValue?.driveEnabled))) scheduleRender();
     return;
   }
   if (area === 'session' && view !== 'open') return;
