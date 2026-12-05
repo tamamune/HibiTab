@@ -26,12 +26,25 @@ const sessionGet = async (key, def) => (await chrome.storage.session.get(key))[k
 
 // ---------------- 初期化 ----------------
 
+async function ensureAlarms(settings) {
+  const s = settings || (await getSettings());
+  const alarms = await chrome.alarms.getAll();
+  const names = new Set(alarms.map((a) => a.name));
+  if (!names.has('idleCheck')) {
+    await chrome.alarms.create('idleCheck', { periodInMinutes: 5, delayInMinutes: 1 });
+  }
+  if (!names.has('driveSync')) {
+    await chrome.alarms.create('driveSync', { periodInMinutes: Math.max(15, s.syncIntervalMinutes || 60), delayInMinutes: 2 });
+  }
+  if (!names.has('cleanup')) {
+    await chrome.alarms.create('cleanup', { periodInMinutes: 360, delayInMinutes: 1 });
+  }
+}
+
 async function setup({ resetTimes }) {
   await getDevice(); // この PC の ID を用意
   const s = await getSettings();
-  await chrome.alarms.create('idleCheck', { periodInMinutes: 5 });
-  await chrome.alarms.create('driveSync', { periodInMinutes: Math.max(15, s.syncIntervalMinutes), delayInMinutes: 2 });
-  await chrome.alarms.create('cleanup', { periodInMinutes: 360, delayInMinutes: 1 });
+  await ensureAlarms(s);
 
   const tabs = await chrome.tabs.query({});
   await queue(async () => {
@@ -47,6 +60,8 @@ async function setup({ resetTimes }) {
 
 chrome.runtime.onInstalled.addListener(() => setup({ resetTimes: false }));
 chrome.runtime.onStartup.addListener(() => setup({ resetTimes: true }));
+// Service Worker 起動時にアラームの常駐を保証
+ensureAlarms().catch((e) => console.warn('ensureAlarms failed:', e));
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !changes.settings) return;
